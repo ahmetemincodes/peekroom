@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>PeekRoom — Özel Ekran Paylaşımı & Sohbet</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -47,7 +47,7 @@
         <form id="create-form" class="lobby-form">
           <div class="form-group">
             <label for="create-name">Görünen Adın</label>
-            <input id="create-name" type="text" placeholder="Örn. Ahmet" maxlength="24" required autocomplete="nickname" />
+            <input id="create-name" type="text" placeholder="Örn. Will" maxlength="24" required autocomplete="nickname" />
           </div>
 
           <div class="form-row">
@@ -81,7 +81,7 @@
 
           <div class="form-group">
             <label for="join-name">Görünen Adın</label>
-            <input id="join-name" type="text" placeholder="Örn. Zeynep" maxlength="24" required autocomplete="nickname" />
+            <input id="join-name" type="text" placeholder="Örn. Jake" maxlength="24" required autocomplete="nickname" />
           </div>
 
           <div class="form-row">
@@ -107,8 +107,8 @@
       <footer class="lobby-features">
         <div class="feature-pill"><i data-lucide="lock"></i> Şifreli Özel Odalar</div>
         <div class="feature-pill"><i data-lucide="pencil"></i> Canlı Çizim</div>
-        <div class="feature-pill"><i data-lucide="shield"></i> Oda Sahibi Yetkileri</div>
-        <div class="feature-pill"><i data-lucide="message-square"></i> Sinema Mesaj Popup</div>
+        <div class="feature-pill"><i data-lucide="flame"></i> Emoji Tepkileri</div>
+        <div class="feature-pill"><i data-lucide="smartphone"></i> Mobil Uyumlu</div>
       </footer>
     </div>
   </main>
@@ -132,13 +132,16 @@
             <i data-lucide="shield-ban"></i>
           </span>
         </div>
-        <button id="btn-copy-link" class="btn btn-secondary btn-sm" type="button">
+        <button id="btn-copy-link" class="btn btn-secondary btn-sm" type="button" title="Davet Linkini Kopyala">
           <i data-lucide="link"></i>
           <span>Davet Linkini Kopyala</span>
         </button>
       </div>
 
       <div class="room-header-right">
+        <span id="ptt-badge" class="ptt-badge hidden">
+          <i data-lucide="mic"></i> Bas-Konuş
+        </span>
         <button id="btn-sound-toggle" class="btn btn-ghost btn-sm" type="button" title="Bildirim Sesi Açık/Kapalı">
           <i data-lucide="bell"></i>
         </button>
@@ -147,7 +150,7 @@
           <span id="participant-count-badge" class="count-pill">1</span>
           <span id="unread-badge" class="unread-dot hidden"></span>
         </button>
-        <button id="btn-leave-room" class="btn btn-danger btn-sm" type="button">
+        <button id="btn-leave-room" class="btn btn-danger btn-sm" type="button" title="Odadan Ayrıl">
           <i data-lucide="phone-off"></i>
           <span>Ayrıl</span>
         </button>
@@ -176,20 +179,32 @@
                 <span>Davet Linkini Kopyala</span>
               </button>
             </div>
+            <p class="shortcut-hint">Kısayollar: <kbd>M</kbd> Mikrofon • <kbd>V</kbd> / <kbd>Space</kbd> Bas-Konuş • <kbd>F</kbd> Tam Ekran</p>
           </div>
 
-          <!-- Active Video Stage (Video + Overlay Annotation Canvas + Bottom-Left Cinema Chat Popups) -->
+          <!-- Active Video Stage -->
           <div id="stage-video-wrapper" class="stage-video-wrapper hidden">
             <video id="screen-video" autoplay playsinline></video>
             <canvas id="annotation-canvas" class="annotation-canvas"></canvas>
 
+            <!-- Floating Emoji Reactions Layer (visible in Fullscreen too!) -->
+            <div id="reactions-layer" class="reactions-layer" aria-hidden="true"></div>
+
             <!-- Top Video Overlay -->
             <div class="video-overlay-top">
-              <div class="presenter-pill">
-                <span class="live-badge">CANLI</span>
-                <span id="presenter-name">Sunucu</span>
-                <span id="stream-meta" class="stream-meta"></span>
+              <div class="video-overlay-left">
+                <div class="presenter-pill">
+                  <span class="live-badge">CANLI</span>
+                  <span id="presenter-name">Sunucu</span>
+                  <span id="stream-meta" class="stream-meta"></span>
+                </div>
+                <!-- Live Ping / FPS Connection Indicator -->
+                <div id="net-stats-pill" class="net-stats-pill hidden" title="Canlı Bağlantı Kalitesi (FPS / Ping)">
+                  <span id="net-stats-dot" class="net-dot good"></span>
+                  <span id="net-stats-text">-- FPS • -- ms</span>
+                </div>
               </div>
+
               <div class="video-actions">
                 <div class="volume-control" id="stream-volume-wrap" title="Yayın Sesi">
                   <button id="btn-mute-stream" class="icon-btn-glass" type="button">
@@ -200,18 +215,27 @@
                 <button id="btn-pip" class="icon-btn-glass" type="button" title="Resim İçinde Resim">
                   <i data-lucide="picture-in-picture-2"></i>
                 </button>
-                <button id="btn-fullscreen" class="icon-btn-glass" type="button" title="Tam Ekran">
+                <button id="btn-fullscreen" class="icon-btn-glass" type="button" title="Tam Ekran (F)">
                   <i data-lucide="maximize"></i>
                 </button>
               </div>
             </div>
 
-            <!-- Floating Annotation Toolbar (shown when drawing mode is active) -->
+            <!-- Quick Floating Reaction Bar (Bottom-Right, works in Fullscreen!) -->
+            <div id="reaction-bar" class="reaction-bar" aria-label="Hızlı Emoji Tepkileri">
+              <button type="button" class="react-btn" data-emoji="😂" title="Kahkaha">😂</button>
+              <button type="button" class="react-btn" data-emoji="🔥" title="Ateş">🔥</button>
+              <button type="button" class="react-btn" data-emoji="❤️" title="Kalp">❤️</button>
+              <button type="button" class="react-btn" data-emoji="😱" title="Şok">😱</button>
+              <button type="button" class="react-btn" data-emoji="👏" title="Alkış">👏</button>
+            </div>
+
+            <!-- Floating Annotation Toolbar -->
             <div id="draw-toolbar" class="draw-toolbar hidden">
               <button id="tool-pen" class="draw-tool-btn active" type="button" title="Kalem">
                 <i data-lucide="pencil"></i>
               </button>
-              <button id="tool-laser" class="draw-tool-btn" type="button" title="Lazer İşaretçi (otomatik silinir)">
+              <button id="tool-laser" class="draw-tool-btn" type="button" title="Lazer İşaretçi">
                 <i data-lucide="sparkles"></i>
               </button>
               <div class="draw-sep"></div>
@@ -236,7 +260,7 @@
         <!-- Bottom Control Dock -->
         <div class="control-dock">
           <div class="dock-group">
-            <button id="btn-mic" class="dock-btn" type="button" title="Mikrofonu Aç/Kapat">
+            <button id="btn-mic" class="dock-btn" type="button" title="Mikrofonu Aç/Kapat (M) • Bas-Konuş: V / Space">
               <i data-lucide="mic-off"></i>
               <span>Mikrofon</span>
             </button>
@@ -291,7 +315,42 @@
         <!-- Chat Panel -->
         <div id="panel-chat" class="sidebar-panel">
           <div id="chat-messages" class="chat-messages"></div>
+
+          <!-- Reply Preview Bar -->
+          <div id="reply-preview" class="reply-preview hidden">
+            <div class="reply-preview-body">
+              <span id="reply-preview-author" class="reply-preview-author"></span>
+              <span id="reply-preview-text" class="reply-preview-text"></span>
+            </div>
+            <button id="btn-cancel-reply" type="button" class="icon-btn-mini" title="Yanıtı iptal et">
+              <i data-lucide="x"></i>
+            </button>
+          </div>
+
+          <!-- Chat Emoji Picker Popover -->
+          <div id="emoji-picker" class="emoji-picker hidden" role="dialog" aria-label="Emoji Seçici">
+            <button type="button" class="emoji-opt">😂</button>
+            <button type="button" class="emoji-opt">❤️</button>
+            <button type="button" class="emoji-opt">🔥</button>
+            <button type="button" class="emoji-opt">😱</button>
+            <button type="button" class="emoji-opt">👏</button>
+            <button type="button" class="emoji-opt">😍</button>
+            <button type="button" class="emoji-opt">😎</button>
+            <button type="button" class="emoji-opt">🤔</button>
+            <button type="button" class="emoji-opt">👍</button>
+            <button type="button" class="emoji-opt">🎉</button>
+            <button type="button" class="emoji-opt">😭</button>
+            <button type="button" class="emoji-opt">👀</button>
+            <button type="button" class="emoji-opt">💀</button>
+            <button type="button" class="emoji-opt">🍿</button>
+            <button type="button" class="emoji-opt">🎬</button>
+            <button type="button" class="emoji-opt">🎧</button>
+          </div>
+
           <form id="chat-form" class="chat-input-bar">
+            <button id="btn-emoji-toggle" type="button" class="btn-emoji" title="Emoji Ekle">
+              <i data-lucide="smile"></i>
+            </button>
             <input id="chat-input" type="text" placeholder="Bir mesaj yaz..." maxlength="500" autocomplete="off" />
             <button type="submit" class="btn-send" title="Gönder">
               <i data-lucide="send"></i>
@@ -301,7 +360,6 @@
 
         <!-- Participants & Host Moderation Panel -->
         <div id="panel-people" class="sidebar-panel hidden">
-          <!-- Host Controls (only visible to room host) -->
           <div id="host-controls" class="host-controls hidden">
             <div class="host-controls-title">
               <i data-lucide="shield"></i>
