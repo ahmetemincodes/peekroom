@@ -28,23 +28,25 @@
     roomPassword: '',
     hasPassword: false,
 
-    // Room moderation settings (controlled by Host)
     roomSettings: {
       locked: false,
       hostOnlyShare: false,
       allowGuestDraw: true
     },
 
-    guestConnections: new Map(), // Host: peerId -> DataConnection
-    hostConnection: null,        // Guest: DataConnection
+    guestConnections: new Map(),
+    hostConnection: null,
 
     participants: new Map(),
     chatHistory: [],
+    replyingTo: null,
 
     // Media
     localScreenStream: null,
     localMicStream: null,
     micEnabled: false,
+    pttActive: false,
+    pttKey: null,
     activeSharerId: null,
     activeShareMeta: '',
     activeScreenCall: null,
@@ -52,15 +54,19 @@
     outgoingMicCalls: new Map(),
     incomingMicAudios: new Map(),
 
+    // Live Stats (Ping / FPS)
+    statsTimer: null,
+    pseudoFullscreen: false,
+
     // Drawing (Zero-freeze overlay canvas)
     drawMode: false,
-    drawTool: 'pen',      // 'pen' | 'laser'
+    drawTool: 'pen',
     drawColor: '#ef4444',
     isPointerDown: false,
     lastNormPoint: null,
     lastSendTs: 0,
-    penSegments: [],      // persistent strokes: { x1, y1, x2, y2, color, width }
-    laserSegments: [],    // temporary strokes: { x1, y1, x2, y2, color, width, ts }
+    penSegments: [],
+    laserSegments: [],
     rafId: null,
     canvasDirty: false,
 
@@ -99,6 +105,7 @@
     roomCodeDisplay: document.getElementById('room-code-display'),
     roomLockBadge: document.getElementById('room-lock-badge'),
     roomClosedBadge: document.getElementById('room-closed-badge'),
+    pttBadge: document.getElementById('ptt-badge'),
     connectionDot: document.getElementById('connection-dot'),
     btnCopyLink: document.getElementById('btn-copy-link'),
     btnSoundToggle: document.getElementById('btn-sound-toggle'),
@@ -111,9 +118,14 @@
     stageVideoWrapper: document.getElementById('stage-video-wrapper'),
     screenVideo: document.getElementById('screen-video'),
     annotationCanvas: document.getElementById('annotation-canvas'),
+    reactionsLayer: document.getElementById('reactions-layer'),
+    reactionBar: document.getElementById('reaction-bar'),
     cinemaChatPopups: document.getElementById('cinema-chat-popups'),
     presenterName: document.getElementById('presenter-name'),
     streamMeta: document.getElementById('stream-meta'),
+    netStatsPill: document.getElementById('net-stats-pill'),
+    netStatsDot: document.getElementById('net-stats-dot'),
+    netStatsText: document.getElementById('net-stats-text'),
     streamVolumeWrap: document.getElementById('stream-volume-wrap'),
     streamVolume: document.getElementById('stream-volume'),
     btnMuteStream: document.getElementById('btn-mute-stream'),
@@ -146,6 +158,12 @@
     optHostOnlyShare: document.getElementById('opt-host-only-share'),
     optAllowGuestDraw: document.getElementById('opt-allow-guest-draw'),
     chatMessages: document.getElementById('chat-messages'),
+    replyPreview: document.getElementById('reply-preview'),
+    replyPreviewAuthor: document.getElementById('reply-preview-author'),
+    replyPreviewText: document.getElementById('reply-preview-text'),
+    btnCancelReply: document.getElementById('btn-cancel-reply'),
+    emojiPicker: document.getElementById('emoji-picker'),
+    btnEmojiToggle: document.getElementById('btn-emoji-toggle'),
     chatForm: document.getElementById('chat-form'),
     chatInput: document.getElementById('chat-input'),
     participantsList: document.getElementById('participants-list'),
@@ -174,7 +192,6 @@
       gain.connect(ctx.destination);
 
       if (type === 'message') {
-        // Soft two-note chime
         osc.type = 'sine';
         osc.frequency.setValueAtTime(660, now);
         osc.frequency.setValueAtTime(880, now + 0.08);
@@ -194,15 +211,13 @@
         osc.stop(now + 0.24);
       }
     } catch {
-      // Ignore autoplay restriction errors before user interaction
+      // Ignore autoplay errors
     }
   }
 
   // ==================== HELPERS ====================
   function refreshIcons() {
-    if (window.lucide) {
-      window.lucide.createIcons();
-    }
+    if (window.lucide) window.lucide.createIcons();
   }
 
   function generateRoomCode() {
@@ -234,15 +249,12 @@
 
   function getInitials(name) {
     const parts = name.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      return (parts[0][0] + parts[1][0]).toUpperCase();
-    }
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
     return name.slice(0, 2).toUpperCase();
   }
 
   function formatTime(ts) {
-    const d = new Date(ts);
-    return d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+    return new Date(ts).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
   }
 
   function showToast(message, type = 'info') {
@@ -301,9 +313,184 @@
     return state.isHost || state.roomSettings.allowGuestDraw;
   }
 
+  function isTypingInField(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
+
+  // ==================== MOBILE-FRIENDLY FULLSCREEN ====================
+  function isCurrentlyFullscreen() {
+    return Boolean(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      state.pseudoFullscreen
+    );
+  }
+
+  function updateFullscreenIcon() {
+    const active = isCurrentlyFullscreen();
+    el.btnFullscreen.innerHTML = active
+      ? '<i data-lucide="minimize"></i>'
+      : '<i data-lucide="maximize"></i>';
+    refreshIcons();
+  }
+
+  async function toggleFullscreen() {
+    if (el.stageVideoWrapper.classList.contains('hidden')) return;
+
+    // Exit fullscreen if active
+    if (state.pseudoFullscreen) {
+      state.pseudoFullscreen = false;
+      el.stageVideoWrapper.classList.remove('pseudo-fullscreen');
+      screen.orientation?.unlock?.();
+      state.canvasDirty = true;
+      updateFullscreenIcon();
+      return;
+    }
+
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      try {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
+      } catch {}
+      screen.orientation?.unlock?.();
+      updateFullscreenIcon();
+      return;
+    }
+
+    // Tier 1: Standard / prefixed Fullscreen API on wrapper (Desktop + Android Chrome/Firefox)
+    const wrapper = el.stageVideoWrapper;
+    const reqFs = wrapper.requestFullscreen || wrapper.webkitRequestFullscreen || wrapper.mozRequestFullScreen || wrapper.msRequestFullscreen;
+    if (reqFs) {
+      try {
+        await reqFs.call(wrapper);
+        screen.orientation?.lock?.('landscape').catch(() => {});
+        state.canvasDirty = true;
+        updateFullscreenIcon();
+        return;
+      } catch {
+        // Fall through to mobile fallbacks
+      }
+    }
+
+    // Tier 2: iOS Safari native video fullscreen if supported
+    if (typeof el.screenVideo.webkitEnterFullscreen === 'function') {
+      try {
+        el.screenVideo.webkitEnterFullscreen();
+        return;
+      } catch {
+        // Fall through to CSS pseudo-fullscreen
+      }
+    }
+
+    // Tier 3: CSS 100dvh Pseudo-Fullscreen (guaranteed to work on all mobile browsers & keeps popups/reactions)
+    state.pseudoFullscreen = true;
+    wrapper.classList.add('pseudo-fullscreen');
+    state.canvasDirty = true;
+    updateFullscreenIcon();
+  }
+
+  // ==================== FLOATING EMOJI REACTIONS ====================
+  function spawnFloatingReaction(emoji, senderName) {
+    if (el.stageVideoWrapper.classList.contains('hidden')) return;
+    const item = document.createElement('div');
+    item.className = 'floating-reaction';
+    const leftPct = 15 + Math.random() * 70;
+    item.style.left = `${leftPct}%`;
+
+    const em = document.createElement('span');
+    em.className = 'floating-reaction-emoji';
+    em.textContent = emoji;
+
+    const name = document.createElement('span');
+    name.className = 'floating-reaction-name';
+    name.textContent = senderName;
+
+    item.appendChild(em);
+    item.appendChild(name);
+    el.reactionsLayer.appendChild(item);
+
+    setTimeout(() => item.remove(), 2450);
+  }
+
+  function sendReaction(emoji) {
+    spawnFloatingReaction(emoji, state.myName);
+    sendControlMessage({ type: 'reaction', emoji, senderName: state.myName });
+  }
+
+  // ==================== LIVE CONNECTION STATS (PING / FPS) ====================
+  function startStatsMonitor() {
+    stopStatsMonitor();
+    el.netStatsPill.classList.remove('hidden');
+
+    const poll = async () => {
+      let pc = null;
+      let isReceiver = false;
+
+      if (state.activeScreenCall && state.activeScreenCall.peerConnection) {
+        pc = state.activeScreenCall.peerConnection;
+        isReceiver = true;
+      } else if (state.outgoingScreenCalls.size > 0) {
+        const firstCall = state.outgoingScreenCalls.values().next().value;
+        if (firstCall && firstCall.peerConnection) {
+          pc = firstCall.peerConnection;
+          isReceiver = false;
+        }
+      }
+
+      if (!pc) {
+        el.netStatsText.textContent = 'Yerel Önizleme';
+        el.netStatsDot.className = 'net-dot good';
+        return;
+      }
+
+      try {
+        const stats = await pc.getStats();
+        let fps = null;
+        let rttMs = null;
+
+        stats.forEach((r) => {
+          if (isReceiver && r.type === 'inbound-rtp' && r.kind === 'video') {
+            if (r.framesPerSecond != null) fps = Math.round(r.framesPerSecond);
+          } else if (!isReceiver && r.type === 'outbound-rtp' && r.kind === 'video') {
+            if (r.framesPerSecond != null) fps = Math.round(r.framesPerSecond);
+          }
+          if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) {
+            if (r.currentRoundTripTime != null) rttMs = Math.round(r.currentRoundTripTime * 1000);
+          }
+        });
+
+        const fpsText = fps != null ? `${fps} FPS` : '-- FPS';
+        const rttText = rttMs != null ? `${rttMs} ms` : '-- ms';
+        el.netStatsText.textContent = `${fpsText} • ${rttText}`;
+
+        let quality = 'good';
+        if ((rttMs != null && rttMs >= 180) || (fps != null && fps < 12)) {
+          quality = 'bad';
+        } else if ((rttMs != null && rttMs >= 80) || (fps != null && fps < 22)) {
+          quality = 'warn';
+        }
+        el.netStatsDot.className = `net-dot ${quality}`;
+      } catch {
+        // Ignore transient stats errors
+      }
+    };
+
+    poll();
+    state.statsTimer = setInterval(poll, 2000);
+  }
+
+  function stopStatsMonitor() {
+    if (state.statsTimer) {
+      clearInterval(state.statsTimer);
+      state.statsTimer = null;
+    }
+    el.netStatsPill.classList.add('hidden');
+  }
+
   // ==================== CINEMA MODE BOTTOM-LEFT POPUPS ====================
   function showCinemaChatPopup(msg) {
-    // Only show when a screen stream is active on stage
     if (el.stageVideoWrapper.classList.contains('hidden')) return;
 
     const popup = document.createElement('div');
@@ -321,7 +508,6 @@
     popup.appendChild(text);
     el.cinemaChatPopups.appendChild(popup);
 
-    // Keep at most 3 popups stacked
     while (el.cinemaChatPopups.children.length > 3) {
       el.cinemaChatPopups.firstElementChild.remove();
     }
@@ -346,12 +532,7 @@
     const scale = Math.min(wrapW / vidW, wrapH / vidH);
     const drawW = vidW * scale;
     const drawH = vidH * scale;
-    return {
-      x: (wrapW - drawW) / 2,
-      y: (wrapH - drawH) / 2,
-      w: drawW,
-      h: drawH
-    };
+    return { x: (wrapW - drawW) / 2, y: (wrapH - drawH) / 2, w: drawW, h: drawH };
   }
 
   function syncCanvasSize() {
@@ -371,8 +552,7 @@
     if (state.rafId) return;
     const loop = () => {
       const now = performance.now();
-      const hasLaser = state.laserSegments.length > 0;
-      if (hasLaser) {
+      if (state.laserSegments.length > 0) {
         state.laserSegments = state.laserSegments.filter((s) => now - s.ts < 1400);
         state.canvasDirty = true;
       }
@@ -421,8 +601,7 @@
     }
 
     for (const seg of state.laserSegments) {
-      const age = now - seg.ts;
-      const alpha = Math.max(0, 1 - age / 1400);
+      const alpha = Math.max(0, 1 - (now - seg.ts) / 1400);
       drawCtx.globalAlpha = alpha;
       drawCtx.strokeStyle = seg.color;
       drawCtx.lineWidth = seg.width + 2;
@@ -453,9 +632,7 @@
     state.penSegments = [];
     state.laserSegments = [];
     state.canvasDirty = true;
-    if (broadcast) {
-      sendControlMessage({ type: 'draw_clear' });
-    }
+    if (broadcast) sendControlMessage({ type: 'draw_clear' });
   }
 
   function pointerToNormalized(e) {
@@ -533,11 +710,7 @@
         return;
       }
 
-      const config = {
-        debug: 1,
-        config: { iceServers: ICE_SERVERS }
-      };
-
+      const config = { debug: 1, config: { iceServers: ICE_SERVERS } };
       const peer = customId ? new Peer(customId, config) : new Peer(config);
       let settled = false;
 
@@ -568,10 +741,8 @@
           } else {
             reject(new Error(`Bağlantı hatası: ${err.message || err.type}`));
           }
-        } else {
-          if (err.type === 'peer-unavailable') {
-            showToast('Hedef katılımcıya ulaşılamadı.', 'error');
-          }
+        } else if (err.type === 'peer-unavailable') {
+          showToast('Hedef katılımcıya ulaşılamadı.', 'error');
         }
       });
     });
@@ -610,9 +781,7 @@
       el.optHostOnlyShare.checked = state.roomSettings.hostOnlyShare;
       el.optAllowGuestDraw.checked = state.roomSettings.allowGuestDraw;
     }
-    if (!canDraw() && state.drawMode) {
-      setDrawMode(false);
-    }
+    if (!canDraw() && state.drawMode) setDrawMode(false);
     if (!canShareScreen() && state.localScreenStream) {
       stopScreenShare(true);
       showToast('Oda sahibi ekran paylaşımını sadece kendisine sınırlandırdı.', 'info');
@@ -621,10 +790,13 @@
   }
 
   function leaveRoom(reasonMsg) {
+    if (state.pseudoFullscreen) toggleFullscreen();
     setDrawMode(false);
     stopAnnotationRenderLoop();
+    stopStatsMonitor();
     stopScreenShare(false);
     stopMicrophone(false);
+    cancelReply();
 
     for (const audio of state.incomingMicAudios.values()) {
       audio.srcObject = null;
@@ -636,15 +808,11 @@
       state.activeScreenCall.close();
       state.activeScreenCall = null;
     }
-
     if (state.hostConnection) {
       state.hostConnection.close();
       state.hostConnection = null;
     }
-
-    for (const conn of state.guestConnections.values()) {
-      conn.close();
-    }
+    for (const conn of state.guestConnections.values()) conn.close();
     state.guestConnections.clear();
 
     if (state.peer) {
@@ -664,15 +832,15 @@
     el.chatMessages.innerHTML = '';
     el.participantsList.innerHTML = '';
     el.cinemaChatPopups.innerHTML = '';
+    el.reactionsLayer.innerHTML = '';
+    el.emojiPicker.classList.add('hidden');
     clearStageVideo();
 
     el.roomView.classList.add('hidden');
     el.lobbyView.classList.remove('hidden');
     setLobbyLoading(false);
 
-    if (reasonMsg) {
-      showToast(reasonMsg, 'info');
-    }
+    if (reasonMsg) showToast(reasonMsg, 'info');
   }
 
   // ==================== HOST FLOW ====================
@@ -781,9 +949,7 @@
             }
           }
 
-          if (state.micEnabled && state.localMicStream) {
-            callPeerWithMic(conn.peer);
-          }
+          if (state.micEnabled && state.localMicStream) callPeerWithMic(conn.peer);
           for (const [pId, p] of state.participants.entries()) {
             if (p.micOn && pId !== state.myPeerId && pId !== conn.peer) {
               const pConn = state.guestConnections.get(pId);
@@ -798,15 +964,8 @@
         handleHostReceivedMessage(conn.peer, data);
       });
 
-      conn.on('close', () => {
-        if (!authenticated) return;
-        handleGuestDisconnected(conn.peer);
-      });
-
-      conn.on('error', () => {
-        if (!authenticated) return;
-        handleGuestDisconnected(conn.peer);
-      });
+      conn.on('close', () => { if (authenticated) handleGuestDisconnected(conn.peer); });
+      conn.on('error', () => { if (authenticated) handleGuestDisconnected(conn.peer); });
     });
   }
 
@@ -818,12 +977,19 @@
       case 'chat': {
         const text = String(data.text || '').trim().slice(0, 500);
         if (!text) return;
+        const replyTo = data.replyTo && typeof data.replyTo === 'object'
+          ? {
+              senderName: String(data.replyTo.senderName || '').slice(0, 24),
+              text: String(data.replyTo.text || '').slice(0, 120)
+            }
+          : null;
         const msg = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           senderId,
           senderName: sender.name,
           color: sender.color,
           text,
+          replyTo,
           ts: Date.now()
         };
         state.chatHistory.push(msg);
@@ -834,9 +1000,16 @@
         break;
       }
 
+      case 'reaction': {
+        const emoji = String(data.emoji || '').slice(0, 8);
+        if (!emoji) return;
+        spawnFloatingReaction(emoji, sender.name);
+        broadcastFromHost({ type: 'reaction', emoji, senderName: sender.name }, senderId);
+        break;
+      }
+
       case 'draw_segment': {
-        if (!state.roomSettings.allowGuestDraw) return;
-        if (!data.seg) return;
+        if (!state.roomSettings.allowGuestDraw || !data.seg) return;
         addAnnotationSegment(data.seg);
         broadcastFromHost({ type: 'draw_segment', seg: data.seg }, senderId);
         break;
@@ -949,9 +1122,7 @@
 
   function broadcastFromHost(payload, excludePeerId = null) {
     for (const [peerId, conn] of state.guestConnections.entries()) {
-      if (peerId !== excludePeerId && conn.open) {
-        conn.send(payload);
-      }
+      if (peerId !== excludePeerId && conn.open) conn.send(payload);
     }
   }
 
@@ -986,13 +1157,10 @@
           }
         }, 12000);
 
-        conn.on('open', () => {
-          conn.send({ type: 'auth', name, password });
-        });
+        conn.on('open', () => conn.send({ type: 'auth', name, password }));
 
         conn.on('data', (data) => {
           if (!data || typeof data !== 'object') return;
-
           if (!done) {
             if (data.type === 'auth_error') {
               done = true;
@@ -1008,9 +1176,7 @@
               return;
             }
           } else {
-            if (data.type === 'kicked') {
-              kickedReason = data.message || 'Odadan çıkarıldınız.';
-            }
+            if (data.type === 'kicked') kickedReason = data.message || 'Odadan çıkarıldınız.';
             handleGuestReceivedMessage(data);
           }
         });
@@ -1051,9 +1217,7 @@
     state.penSegments = Array.isArray(data.penSegments) ? data.penSegments : [];
 
     state.participants.clear();
-    for (const p of data.participants || []) {
-      state.participants.set(p.id, p);
-    }
+    for (const p of data.participants || []) state.participants.set(p.id, p);
 
     enterRoomUI();
     addSystemMessage(`"${state.roomCode}" odasına katıldın.`);
@@ -1094,6 +1258,11 @@
         break;
       }
 
+      case 'reaction': {
+        if (data.emoji) spawnFloatingReaction(data.emoji, data.senderName || 'Katılımcı');
+        break;
+      }
+
       case 'draw_segment': {
         if (data.seg) addAnnotationSegment(data.seg);
         break;
@@ -1114,15 +1283,7 @@
 
       case 'force_mute': {
         if (state.micEnabled && state.localMicStream) {
-          state.micEnabled = false;
-          state.localMicStream.getAudioTracks().forEach((t) => { t.enabled = false; });
-          const me = state.participants.get(state.myPeerId);
-          if (me) me.micOn = false;
-          if (state.hostConnection && state.hostConnection.open) {
-            state.hostConnection.send({ type: 'mic_state', micOn: false });
-          }
-          updateControlButtons();
-          renderParticipants();
+          setMicrophoneEnabled(false, false);
           showToast('Oda sahibi mikrofonunuzu kapattı.', 'info');
         }
         break;
@@ -1139,17 +1300,13 @@
 
       case 'share_started': {
         for (const p of state.participants.values()) p.isSharing = false;
-        if (state.localScreenStream && data.peerId !== state.myPeerId) {
-          stopScreenShare(false);
-        }
+        if (state.localScreenStream && data.peerId !== state.myPeerId) stopScreenShare(false);
         state.activeSharerId = data.peerId;
         state.activeShareMeta = data.meta || '';
         const sharer = state.participants.get(data.peerId);
         if (sharer) sharer.isSharing = true;
         renderParticipants();
-        if (data.peerId !== state.myPeerId) {
-          addSystemMessage(`${data.name} ekran paylaşmaya başladı.`);
-        }
+        if (data.peerId !== state.myPeerId) addSystemMessage(`${data.name} ekran paylaşmaya başladı.`);
         break;
       }
 
@@ -1169,22 +1326,18 @@
       }
 
       case 'request_screen_for': {
-        if (state.localScreenStream && data.targetPeerId) {
-          callPeerWithScreen(data.targetPeerId);
-        }
+        if (state.localScreenStream && data.targetPeerId) callPeerWithScreen(data.targetPeerId);
         break;
       }
 
       case 'request_mic_for': {
-        if (state.micEnabled && state.localMicStream && data.targetPeerId) {
-          callPeerWithMic(data.targetPeerId);
-        }
+        if (state.micEnabled && state.localMicStream && data.targetPeerId) callPeerWithMic(data.targetPeerId);
         break;
       }
     }
   }
 
-  // ==================== MEDIA (SCREEN + MIC) ====================
+  // ==================== MEDIA (SCREEN + MIC + PUSH-TO-TALK) ====================
   function setupCommonPeerHandlers(peer) {
     peer.on('call', (call) => {
       const meta = call.metadata || {};
@@ -1192,9 +1345,7 @@
 
       call.on('stream', (remoteStream) => {
         if (meta.kind === 'screen') {
-          if (state.activeScreenCall && state.activeScreenCall !== call) {
-            state.activeScreenCall.close();
-          }
+          if (state.activeScreenCall && state.activeScreenCall !== call) state.activeScreenCall.close();
           state.activeScreenCall = call;
           const sharer = state.participants.get(call.peer);
           const presenter = meta.name || (sharer ? sharer.name : 'Katılımcı');
@@ -1207,9 +1358,7 @@
       call.on('close', () => {
         if (meta.kind === 'screen' && state.activeScreenCall === call) {
           state.activeScreenCall = null;
-          if (!state.localScreenStream) {
-            clearStageVideo();
-          }
+          if (!state.localScreenStream) clearStageVideo();
         } else if (meta.kind === 'mic') {
           removeRemoteMicAudio(call.peer);
         }
@@ -1220,6 +1369,10 @@
   async function startScreenShare() {
     if (!canShareScreen()) {
       showToast('Bu odada sadece oda sahibi ekran paylaşabilir.', 'error');
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      showToast('Bu mobil tarayıcı ekran paylaşımını desteklemiyor; izleyici olarak katılabilirsin.', 'info');
       return;
     }
 
@@ -1239,9 +1392,7 @@
           : false
       });
 
-      if (state.localScreenStream) {
-        stopScreenShare(false);
-      }
+      if (state.localScreenStream) stopScreenShare(false);
 
       state.localScreenStream = stream;
       state.activeSharerId = state.myPeerId;
@@ -1251,9 +1402,7 @@
       if (me) me.isSharing = true;
 
       const videoTrack = stream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.onended = () => stopScreenShare(true);
-      }
+      if (videoTrack) videoTrack.onended = () => stopScreenShare(true);
 
       showStageVideo(stream, `${state.myName} (Sen)`, preset.label, true);
       updateControlButtons();
@@ -1276,9 +1425,7 @@
       }
 
       for (const peerId of state.participants.keys()) {
-        if (peerId !== state.myPeerId) {
-          callPeerWithScreen(peerId);
-        }
+        if (peerId !== state.myPeerId) callPeerWithScreen(peerId);
       }
 
       showToast(`Ekran paylaşımı başladı (${preset.label})`, 'success');
@@ -1295,15 +1442,9 @@
     if (existing) existing.close();
 
     const call = state.peer.call(targetPeerId, state.localScreenStream, {
-      metadata: {
-        kind: 'screen',
-        name: state.myName,
-        quality: state.activeShareMeta
-      }
+      metadata: { kind: 'screen', name: state.myName, quality: state.activeShareMeta }
     });
-    if (call) {
-      state.outgoingScreenCalls.set(targetPeerId, call);
-    }
+    if (call) state.outgoingScreenCalls.set(targetPeerId, call);
   }
 
   function stopScreenShare(notify = true) {
@@ -1315,9 +1456,7 @@
     });
     state.localScreenStream = null;
 
-    for (const call of state.outgoingScreenCalls.values()) {
-      call.close();
-    }
+    for (const call of state.outgoingScreenCalls.values()) call.close();
     state.outgoingScreenCalls.clear();
 
     const me = state.participants.get(state.myPeerId);
@@ -1342,45 +1481,50 @@
     }
   }
 
-  async function toggleMicrophone() {
-    if (!state.localMicStream) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
-        state.localMicStream = stream;
-        state.micEnabled = true;
-
-        for (const peerId of state.participants.keys()) {
-          if (peerId !== state.myPeerId) {
-            callPeerWithMic(peerId);
-          }
-        }
-        showToast('Mikrofon açıldı', 'success');
-      } catch (err) {
-        showToast('Mikrofon izni alınamadı: ' + err.message, 'error');
-        return;
-      }
-    } else {
-      state.micEnabled = !state.micEnabled;
-      state.localMicStream.getAudioTracks().forEach((t) => {
-        t.enabled = state.micEnabled;
+  async function ensureMicStream() {
+    if (state.localMicStream) return true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false
       });
-      showToast(state.micEnabled ? 'Mikrofon açıldı' : 'Mikrofon kapatıldı', 'info');
+      state.localMicStream = stream;
+      for (const peerId of state.participants.keys()) {
+        if (peerId !== state.myPeerId) callPeerWithMic(peerId);
+      }
+      return true;
+    } catch (err) {
+      showToast('Mikrofon izni alınamadı: ' + err.message, 'error');
+      return false;
     }
+  }
 
+  async function setMicrophoneEnabled(enabled, announce = true) {
+    if (enabled && !state.localMicStream) {
+      const ok = await ensureMicStream();
+      if (!ok) return false;
+    }
+    state.micEnabled = enabled;
+    if (state.localMicStream) {
+      state.localMicStream.getAudioTracks().forEach((t) => { t.enabled = enabled; });
+    }
     const me = state.participants.get(state.myPeerId);
-    if (me) me.micOn = state.micEnabled;
+    if (me) me.micOn = enabled;
 
     if (state.isHost) {
-      broadcastFromHost({ type: 'mic_state', peerId: state.myPeerId, micOn: state.micEnabled });
+      broadcastFromHost({ type: 'mic_state', peerId: state.myPeerId, micOn: enabled });
     } else if (state.hostConnection && state.hostConnection.open) {
-      state.hostConnection.send({ type: 'mic_state', micOn: state.micEnabled });
+      state.hostConnection.send({ type: 'mic_state', micOn: enabled });
     }
 
     updateControlButtons();
     renderParticipants();
+    if (announce) showToast(enabled ? 'Mikrofon açıldı' : 'Mikrofon kapatıldı', enabled ? 'success' : 'info');
+    return true;
+  }
+
+  function toggleMicrophone() {
+    setMicrophoneEnabled(!state.micEnabled, true);
   }
 
   function callPeerWithMic(targetPeerId) {
@@ -1391,9 +1535,7 @@
     const call = state.peer.call(targetPeerId, state.localMicStream, {
       metadata: { kind: 'mic', name: state.myName }
     });
-    if (call) {
-      state.outgoingMicCalls.set(targetPeerId, call);
-    }
+    if (call) state.outgoingMicCalls.set(targetPeerId, call);
   }
 
   function stopMicrophone(notify = false) {
@@ -1402,13 +1544,11 @@
       state.localMicStream = null;
     }
     state.micEnabled = false;
-    for (const call of state.outgoingMicCalls.values()) {
-      call.close();
-    }
+    state.pttActive = false;
+    el.pttBadge.classList.add('hidden');
+    for (const call of state.outgoingMicCalls.values()) call.close();
     state.outgoingMicCalls.clear();
-    if (notify) {
-      updateControlButtons();
-    }
+    if (notify) updateControlButtons();
   }
 
   function attachRemoteMicAudio(peerId, stream) {
@@ -1446,9 +1586,7 @@
     el.screenVideo.srcObject = stream;
     el.screenVideo.muted = isLocalPreview;
     el.streamVolumeWrap.classList.toggle('hidden', isLocalPreview);
-    if (!isLocalPreview) {
-      el.screenVideo.volume = parseFloat(el.streamVolume.value);
-    }
+    if (!isLocalPreview) el.screenVideo.volume = parseFloat(el.streamVolume.value);
 
     el.presenterName.textContent = presenterName;
     el.streamMeta.textContent = metaLabel ? `• ${metaLabel}` : '';
@@ -1456,11 +1594,15 @@
 
     state.canvasDirty = true;
     startAnnotationRenderLoop();
+    startStatsMonitor();
+    updateFullscreenIcon();
   }
 
   function clearStageVideo() {
+    if (state.pseudoFullscreen) toggleFullscreen();
     setDrawMode(false);
     stopAnnotationRenderLoop();
+    stopStatsMonitor();
     el.screenVideo.srcObject = null;
     el.stageVideoWrapper.classList.add('hidden');
     el.stageEmpty.classList.remove('hidden');
@@ -1493,10 +1635,28 @@
     refreshIcons();
   }
 
-  // ==================== CHAT & PARTICIPANTS UI ====================
+  // ==================== CHAT, REPLY & PARTICIPANTS UI ====================
+  function setReplyTarget(msg) {
+    state.replyingTo = {
+      senderName: msg.senderId === state.myPeerId ? state.myName : msg.senderName,
+      text: msg.text.slice(0, 120)
+    };
+    el.replyPreviewAuthor.textContent = `${state.replyingTo.senderName} yanıtlanıyor`;
+    el.replyPreviewText.textContent = state.replyingTo.text;
+    el.replyPreview.classList.remove('hidden');
+    el.chatInput.focus();
+  }
+
+  function cancelReply() {
+    state.replyingTo = null;
+    el.replyPreview.classList.add('hidden');
+  }
+
   function sendChatMessage(text) {
     const clean = text.trim().slice(0, 500);
     if (!clean) return;
+    const replyTo = state.replyingTo ? { ...state.replyingTo } : null;
+    cancelReply();
 
     if (state.isHost) {
       const me = state.participants.get(state.myPeerId);
@@ -1506,6 +1666,7 @@
         senderName: state.myName,
         color: me ? me.color : '#6366f1',
         text: clean,
+        replyTo,
         ts: Date.now()
       };
       state.chatHistory.push(msg);
@@ -1513,7 +1674,7 @@
       showCinemaChatPopup(msg);
       broadcastFromHost({ type: 'chat', msg });
     } else if (state.hostConnection && state.hostConnection.open) {
-      state.hostConnection.send({ type: 'chat', text: clean });
+      state.hostConnection.send({ type: 'chat', text: clean, replyTo });
     }
   }
 
@@ -1557,17 +1718,41 @@
     const time = document.createElement('span');
     time.textContent = formatTime(msg.ts);
 
+    const replyBtn = document.createElement('button');
+    replyBtn.type = 'button';
+    replyBtn.className = 'btn-reply-msg';
+    replyBtn.title = 'Yanıtla';
+    replyBtn.innerHTML = '<i data-lucide="reply"></i>';
+    replyBtn.addEventListener('click', () => setReplyTarget(msg));
+
     meta.appendChild(author);
     meta.appendChild(time);
+    meta.appendChild(replyBtn);
 
     const bubble = document.createElement('div');
     bubble.className = 'chat-msg-bubble';
-    renderTextWithSafeLinks(bubble, msg.text);
+
+    if (msg.replyTo && msg.replyTo.text) {
+      const quote = document.createElement('div');
+      quote.className = 'chat-reply-quote';
+      const qAuthor = document.createElement('strong');
+      qAuthor.textContent = msg.replyTo.senderName || 'Mesaj';
+      const qText = document.createElement('span');
+      qText.textContent = msg.replyTo.text;
+      quote.appendChild(qAuthor);
+      quote.appendChild(qText);
+      bubble.appendChild(quote);
+    }
+
+    const bodySpan = document.createElement('span');
+    renderTextWithSafeLinks(bodySpan, msg.text);
+    bubble.appendChild(bodySpan);
 
     wrap.appendChild(meta);
     wrap.appendChild(bubble);
     el.chatMessages.appendChild(wrap);
     el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+    refreshIcons();
 
     if (!isHistory && !isSelf && (!state.sidebarOpen || state.activeSidebarTab !== 'chat')) {
       state.unreadCount++;
@@ -1579,9 +1764,7 @@
     if (state.unreadCount > 0) {
       el.chatTabBadge.textContent = state.unreadCount > 99 ? '99+' : String(state.unreadCount);
       el.chatTabBadge.classList.remove('hidden');
-      if (!state.sidebarOpen) {
-        el.unreadBadge.classList.remove('hidden');
-      }
+      if (!state.sidebarOpen) el.unreadBadge.classList.remove('hidden');
     } else {
       el.chatTabBadge.classList.add('hidden');
       el.unreadBadge.classList.add('hidden');
@@ -1634,9 +1817,7 @@
         shareSpan.textContent = p.isHost ? '• Ekran Paylaşıyor' : 'Ekran Paylaşıyor';
         roleEl.appendChild(shareSpan);
       }
-      if (!p.isHost && !p.isSharing) {
-        roleEl.textContent = 'Katılımcı';
-      }
+      if (!p.isHost && !p.isSharing) roleEl.textContent = 'Katılımcı';
 
       info.appendChild(nameEl);
       info.appendChild(roleEl);
@@ -1652,7 +1833,6 @@
         ? `<i data-lucide="mic" class="mic-on" title="Mikrofon açık"></i>`
         : `<i data-lucide="mic-off" title="Mikrofon kapalı"></i>`;
 
-      // Host moderation buttons for remote guests
       if (state.isHost && p.id !== state.myPeerId) {
         if (p.micOn) {
           const muteBtn = document.createElement('button');
@@ -1678,6 +1858,40 @@
     }
 
     refreshIcons();
+  }
+
+  // ==================== KEYBOARD SHORTCUTS & PUSH-TO-TALK ====================
+  function setupKeyboardShortcuts() {
+    window.addEventListener('keydown', async (e) => {
+      if (el.roomView.classList.contains('hidden')) return;
+      if (isTypingInField(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'm' && !e.repeat) {
+        e.preventDefault();
+        toggleMicrophone();
+      } else if (key === 'f' && !e.repeat) {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if ((key === 'v' || e.code === 'Space') && !e.repeat) {
+        e.preventDefault();
+        if (!state.micEnabled && !state.pttActive) {
+          state.pttActive = true;
+          state.pttKey = e.code;
+          el.pttBadge.classList.remove('hidden');
+          await setMicrophoneEnabled(true, false);
+        }
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (state.pttActive && e.code === state.pttKey) {
+        state.pttActive = false;
+        state.pttKey = null;
+        el.pttBadge.classList.add('hidden');
+        setMicrophoneEnabled(false, false);
+      }
+    });
   }
 
   // ==================== EVENT LISTENERS ====================
@@ -1726,15 +1940,19 @@
     });
 
     el.btnShareScreen.addEventListener('click', () => {
-      if (state.localScreenStream) {
-        stopScreenShare(true);
-      } else {
-        startScreenShare();
-      }
+      if (state.localScreenStream) stopScreenShare(true);
+      else startScreenShare();
     });
     el.btnEmptyShare.addEventListener('click', startScreenShare);
     el.btnMic.addEventListener('click', toggleMicrophone);
     el.btnDrawToggle.addEventListener('click', () => setDrawMode(!state.drawMode));
+
+    // Floating Reactions
+    el.reactionBar.addEventListener('click', (e) => {
+      const btn = e.target.closest('.react-btn');
+      if (!btn) return;
+      sendReaction(btn.dataset.emoji);
+    });
 
     // Drawing tools
     el.toolPen.addEventListener('click', () => {
@@ -1756,7 +1974,7 @@
     });
     el.btnClearDraw.addEventListener('click', () => clearAnnotations(true));
 
-    // Pointer events on overlay canvas (throttled vector transmission = zero video freeze)
+    // Pointer events on overlay canvas
     el.annotationCanvas.addEventListener('pointerdown', (e) => {
       if (!state.drawMode || !canDraw()) return;
       el.annotationCanvas.setPointerCapture(e.pointerId);
@@ -1768,7 +1986,7 @@
     el.annotationCanvas.addEventListener('pointermove', (e) => {
       if (!state.isPointerDown || !state.drawMode) return;
       const now = performance.now();
-      if (now - state.lastSendTs < 16) return; // max ~60Hz vector segments
+      if (now - state.lastSendTs < 16) return;
       state.lastSendTs = now;
 
       const nextPt = pointerToNormalized(e);
@@ -1805,7 +2023,14 @@
     el.annotationCanvas.addEventListener('pointercancel', endDraw);
 
     window.addEventListener('resize', () => { state.canvasDirty = true; });
-    document.addEventListener('fullscreenchange', () => { state.canvasDirty = true; });
+    document.addEventListener('fullscreenchange', () => {
+      state.canvasDirty = true;
+      updateFullscreenIcon();
+    });
+    document.addEventListener('webkitfullscreenchange', () => {
+      state.canvasDirty = true;
+      updateFullscreenIcon();
+    });
     el.screenVideo.addEventListener('loadedmetadata', () => { state.canvasDirty = true; });
 
     // Host moderation toggles
@@ -1828,21 +2053,12 @@
       refreshIcons();
     });
 
-    el.btnFullscreen.addEventListener('click', () => {
-      if (!document.fullscreenElement) {
-        el.stageVideoWrapper.requestFullscreen?.().catch(() => {});
-      } else {
-        document.exitFullscreen?.().catch(() => {});
-      }
-    });
+    el.btnFullscreen.addEventListener('click', toggleFullscreen);
 
     el.btnPip.addEventListener('click', async () => {
       try {
-        if (document.pictureInPictureElement) {
-          await document.exitPictureInPicture();
-        } else if (el.screenVideo.requestPictureInPicture) {
-          await el.screenVideo.requestPictureInPicture();
-        }
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else if (el.screenVideo.requestPictureInPicture) await el.screenVideo.requestPictureInPicture();
       } catch {
         showToast('Resim İçinde Resim bu tarayıcıda desteklenmiyor.', 'info');
       }
@@ -1876,16 +2092,39 @@
       el.panelChat.classList.add('hidden');
     });
 
+    // Reply cancel & Emoji Picker
+    el.btnCancelReply.addEventListener('click', cancelReply);
+
+    el.btnEmojiToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      el.emojiPicker.classList.toggle('hidden');
+    });
+
+    el.emojiPicker.addEventListener('click', (e) => {
+      const btn = e.target.closest('.emoji-opt');
+      if (!btn) return;
+      el.chatInput.value += btn.textContent;
+      el.emojiPicker.classList.add('hidden');
+      el.chatInput.focus();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!el.emojiPicker.contains(e.target) && !el.btnEmojiToggle.contains(e.target)) {
+        el.emojiPicker.classList.add('hidden');
+      }
+    });
+
+    // Chat submit
     el.chatForm.addEventListener('submit', (e) => {
       e.preventDefault();
       sendChatMessage(el.chatInput.value);
       el.chatInput.value = '';
     });
 
+    setupKeyboardShortcuts();
+
     window.addEventListener('beforeunload', () => {
-      if (state.peer) {
-        state.peer.destroy();
-      }
+      if (state.peer) state.peer.destroy();
     });
   }
 
