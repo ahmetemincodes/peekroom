@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ShareRoom — Özel Ekran Paylaşımı & Sohbet</title>
+  <title>PeekRoom — Özel Ekran Paylaşımı & Sohbet</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
@@ -23,11 +23,11 @@
       <header class="lobby-header">
         <div class="brand-badge">
           <span class="brand-icon"><i data-lucide="monitor-play"></i></span>
-          <span class="brand-name">ShareRoom</span>
+          <span class="brand-name">PeekRoom</span>
         </div>
-        <h1>Özel Odada Ekran Paylaş & Sohbet Et</h1>
+        <h1>Özel Odada Ekran Paylaş & Birlikte İzle</h1>
         <p class="lobby-subtitle">
-          Sunucusuz, uçtan uca WebRTC bağlantısı ile anında özel oda oluştur, davet linkini paylaş, yüksek kalitede ekranını ve sesini aktar.
+          Sunucusuz, uçtan uca WebRTC bağlantısı ile özel oda oluştur, davet linkini paylaş, ekran üzerine çizim yap ve anlık sohbet et.
         </p>
       </header>
 
@@ -106,9 +106,9 @@
 
       <footer class="lobby-features">
         <div class="feature-pill"><i data-lucide="lock"></i> Şifreli Özel Odalar</div>
-        <div class="feature-pill"><i data-lucide="monitor"></i> 1080p 60FPS Ekran</div>
-        <div class="feature-pill"><i data-lucide="mic"></i> Ses & Sistem Sesi</div>
-        <div class="feature-pill"><i data-lucide="message-square"></i> Anlık Sohbet</div>
+        <div class="feature-pill"><i data-lucide="pencil"></i> Canlı Çizim</div>
+        <div class="feature-pill"><i data-lucide="shield"></i> Oda Sahibi Yetkileri</div>
+        <div class="feature-pill"><i data-lucide="message-square"></i> Sinema Mesaj Popup</div>
       </footer>
     </div>
   </main>
@@ -120,13 +120,16 @@
       <div class="room-header-left">
         <div class="brand-mini">
           <i data-lucide="monitor-play"></i>
-          <span>ShareRoom</span>
+          <span>PeekRoom</span>
         </div>
         <div class="room-code-pill">
           <span class="status-dot online" id="connection-dot" title="Bağlı"></span>
           <span id="room-code-display" class="mono-text">---</span>
           <span id="room-lock-badge" class="lock-badge hidden" title="Şifre korumalı oda">
             <i data-lucide="lock"></i>
+          </span>
+          <span id="room-closed-badge" class="closed-badge hidden" title="Oda yeni girişlere kilitli">
+            <i data-lucide="shield-ban"></i>
           </span>
         </div>
         <button id="btn-copy-link" class="btn btn-secondary btn-sm" type="button">
@@ -136,6 +139,9 @@
       </div>
 
       <div class="room-header-right">
+        <button id="btn-sound-toggle" class="btn btn-ghost btn-sm" type="button" title="Bildirim Sesi Açık/Kapalı">
+          <i data-lucide="bell"></i>
+        </button>
         <button id="btn-toggle-sidebar" class="btn btn-ghost btn-sm" type="button" title="Sohbet ve Katılımcılar">
           <i data-lucide="panel-right"></i>
           <span id="participant-count-badge" class="count-pill">1</span>
@@ -172,9 +178,12 @@
             </div>
           </div>
 
-          <!-- Active Video Stage -->
+          <!-- Active Video Stage (Video + Overlay Annotation Canvas + Bottom-Left Cinema Chat Popups) -->
           <div id="stage-video-wrapper" class="stage-video-wrapper hidden">
             <video id="screen-video" autoplay playsinline></video>
+            <canvas id="annotation-canvas" class="annotation-canvas"></canvas>
+
+            <!-- Top Video Overlay -->
             <div class="video-overlay-top">
               <div class="presenter-pill">
                 <span class="live-badge">CANLI</span>
@@ -196,6 +205,31 @@
                 </button>
               </div>
             </div>
+
+            <!-- Floating Annotation Toolbar (shown when drawing mode is active) -->
+            <div id="draw-toolbar" class="draw-toolbar hidden">
+              <button id="tool-pen" class="draw-tool-btn active" type="button" title="Kalem">
+                <i data-lucide="pencil"></i>
+              </button>
+              <button id="tool-laser" class="draw-tool-btn" type="button" title="Lazer İşaretçi (otomatik silinir)">
+                <i data-lucide="sparkles"></i>
+              </button>
+              <div class="draw-sep"></div>
+              <div class="color-swatches" id="color-swatches">
+                <button type="button" class="swatch active" data-color="#ef4444" style="background:#ef4444" title="Kırmızı"></button>
+                <button type="button" class="swatch" data-color="#facc15" style="background:#facc15" title="Sarı"></button>
+                <button type="button" class="swatch" data-color="#22c55e" style="background:#22c55e" title="Yeşil"></button>
+                <button type="button" class="swatch" data-color="#38bdf8" style="background:#38bdf8" title="Mavi"></button>
+                <button type="button" class="swatch" data-color="#ffffff" style="background:#ffffff" title="Beyaz"></button>
+              </div>
+              <div class="draw-sep"></div>
+              <button id="btn-clear-draw" class="draw-tool-btn danger" type="button" title="Tüm Çizimleri Temizle">
+                <i data-lucide="trash-2"></i>
+              </button>
+            </div>
+
+            <!-- Bottom-Left Cinema Chat Popups (visible even in Fullscreen!) -->
+            <div id="cinema-chat-popups" class="cinema-chat-popups" aria-live="polite"></div>
           </div>
         </div>
 
@@ -210,6 +244,11 @@
             <button id="btn-share-screen" class="dock-btn dock-btn-accent" type="button">
               <i data-lucide="monitor-up"></i>
               <span>Ekran Paylaş</span>
+            </button>
+
+            <button id="btn-draw-toggle" class="dock-btn" type="button" title="Ekran Üzerine Çizim Yap">
+              <i data-lucide="pencil"></i>
+              <span>Çizim</span>
             </button>
           </div>
 
@@ -260,8 +299,28 @@
           </form>
         </div>
 
-        <!-- Participants Panel -->
+        <!-- Participants & Host Moderation Panel -->
         <div id="panel-people" class="sidebar-panel hidden">
+          <!-- Host Controls (only visible to room host) -->
+          <div id="host-controls" class="host-controls hidden">
+            <div class="host-controls-title">
+              <i data-lucide="shield"></i>
+              <span>Oda Sahibi Yetkileri</span>
+            </div>
+            <label class="host-toggle-row">
+              <span>Odayı kilitle (yeni girişleri engelle)</span>
+              <input id="opt-lock-room" type="checkbox" />
+            </label>
+            <label class="host-toggle-row">
+              <span>Sadece oda sahibi ekran paylaşsın</span>
+              <input id="opt-host-only-share" type="checkbox" />
+            </label>
+            <label class="host-toggle-row">
+              <span>Katılımcılar ekrana çizim yapabilsin</span>
+              <input id="opt-allow-guest-draw" type="checkbox" checked />
+            </label>
+          </div>
+
           <div id="participants-list" class="participants-list"></div>
         </div>
       </aside>
