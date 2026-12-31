@@ -121,6 +121,8 @@
     reactionsLayer: document.getElementById('reactions-layer'),
     reactionBar: document.getElementById('reaction-bar'),
     cinemaChatPopups: document.getElementById('cinema-chat-popups'),
+    fsChatForm: document.getElementById('fs-chat-form'),
+    fsChatInput: document.getElementById('fs-chat-input'),
     presenterName: document.getElementById('presenter-name'),
     streamMeta: document.getElementById('stream-meta'),
     netStatsPill: document.getElementById('net-stats-pill'),
@@ -1251,8 +1253,8 @@
       case 'chat': {
         state.chatHistory.push(data.msg);
         renderChatMessage(data.msg);
+        showCinemaChatPopup(data.msg);
         if (data.msg.senderId !== state.myPeerId) {
-          showCinemaChatPopup(data.msg);
           playNotificationSound('message');
         }
         break;
@@ -2114,11 +2116,17 @@
       }
     });
 
-    // Chat submit
+    // Chat submit (sidebar + fullscreen quick chat)
     el.chatForm.addEventListener('submit', (e) => {
       e.preventDefault();
       sendChatMessage(el.chatInput.value);
       el.chatInput.value = '';
+    });
+
+    el.fsChatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      sendChatMessage(el.fsChatInput.value);
+      el.fsChatInput.value = '';
     });
 
     setupKeyboardShortcuts();
