@@ -252,8 +252,15 @@
               </button>
             </div>
 
-            <!-- Bottom-Left Cinema Chat Popups (visible even in Fullscreen!) -->
+            <!-- Bottom-Left Cinema Chat Popups + Fullscreen Quick Chat Input -->
             <div id="cinema-chat-popups" class="cinema-chat-popups" aria-live="polite"></div>
+
+            <form id="fs-chat-form" class="fs-chat-form" autocomplete="off">
+              <input id="fs-chat-input" type="text" placeholder="Tam ekranda mesaj yaz..." maxlength="500" />
+              <button type="submit" class="fs-chat-send" title="Gönder">
+                <i data-lucide="send"></i>
+              </button>
+            </form>
           </div>
         </div>
 
