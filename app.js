@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const PEER_PREFIX = 'shareroom-v1-';
+  const PEER_PREFIX = 'peekroom-v1-';
   const ICE_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -28,12 +28,16 @@
     roomPassword: '',
     hasPassword: false,
 
-    // Host: Map<peerId, DataConnection>
-    guestConnections: new Map(),
-    // Guest: DataConnection to Host
-    hostConnection: null,
+    // Room moderation settings (controlled by Host)
+    roomSettings: {
+      locked: false,
+      hostOnlyShare: false,
+      allowGuestDraw: true
+    },
 
-    // Map<peerId, { id, name, isHost, micOn, isSharing, color }>
+    guestConnections: new Map(), // Host: peerId -> DataConnection
+    hostConnection: null,        // Guest: DataConnection
+
     participants: new Map(),
     chatHistory: [],
 
@@ -44,11 +48,25 @@
     activeSharerId: null,
     activeShareMeta: '',
     activeScreenCall: null,
-    outgoingScreenCalls: new Map(), // peerId -> MediaConnection
-    outgoingMicCalls: new Map(),    // peerId -> MediaConnection
-    incomingMicAudios: new Map(),   // peerId -> HTMLAudioElement
+    outgoingScreenCalls: new Map(),
+    outgoingMicCalls: new Map(),
+    incomingMicAudios: new Map(),
 
-    // UI
+    // Drawing (Zero-freeze overlay canvas)
+    drawMode: false,
+    drawTool: 'pen',      // 'pen' | 'laser'
+    drawColor: '#ef4444',
+    isPointerDown: false,
+    lastNormPoint: null,
+    lastSendTs: 0,
+    penSegments: [],      // persistent strokes: { x1, y1, x2, y2, color, width }
+    laserSegments: [],    // temporary strokes: { x1, y1, x2, y2, color, width, ts }
+    rafId: null,
+    canvasDirty: false,
+
+    // Notifications & UI
+    soundEnabled: true,
+    audioCtx: null,
     unreadCount: 0,
     sidebarOpen: true,
     activeSidebarTab: 'chat'
@@ -80,8 +98,10 @@
 
     roomCodeDisplay: document.getElementById('room-code-display'),
     roomLockBadge: document.getElementById('room-lock-badge'),
+    roomClosedBadge: document.getElementById('room-closed-badge'),
     connectionDot: document.getElementById('connection-dot'),
     btnCopyLink: document.getElementById('btn-copy-link'),
+    btnSoundToggle: document.getElementById('btn-sound-toggle'),
     btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
     participantCountBadge: document.getElementById('participant-count-badge'),
     unreadBadge: document.getElementById('unread-badge'),
@@ -90,6 +110,8 @@
     stageEmpty: document.getElementById('stage-empty'),
     stageVideoWrapper: document.getElementById('stage-video-wrapper'),
     screenVideo: document.getElementById('screen-video'),
+    annotationCanvas: document.getElementById('annotation-canvas'),
+    cinemaChatPopups: document.getElementById('cinema-chat-popups'),
     presenterName: document.getElementById('presenter-name'),
     streamMeta: document.getElementById('stream-meta'),
     streamVolumeWrap: document.getElementById('stream-volume-wrap'),
@@ -100,8 +122,15 @@
     btnEmptyShare: document.getElementById('btn-empty-share'),
     btnEmptyCopy: document.getElementById('btn-empty-copy'),
 
+    drawToolbar: document.getElementById('draw-toolbar'),
+    toolPen: document.getElementById('tool-pen'),
+    toolLaser: document.getElementById('tool-laser'),
+    colorSwatches: document.getElementById('color-swatches'),
+    btnClearDraw: document.getElementById('btn-clear-draw'),
+
     btnMic: document.getElementById('btn-mic'),
     btnShareScreen: document.getElementById('btn-share-screen'),
+    btnDrawToggle: document.getElementById('btn-draw-toggle'),
     qualitySelect: document.getElementById('quality-select'),
     systemAudioToggle: document.getElementById('system-audio-toggle'),
 
@@ -112,12 +141,62 @@
     peopleTabCount: document.getElementById('people-tab-count'),
     panelChat: document.getElementById('panel-chat'),
     panelPeople: document.getElementById('panel-people'),
+    hostControls: document.getElementById('host-controls'),
+    optLockRoom: document.getElementById('opt-lock-room'),
+    optHostOnlyShare: document.getElementById('opt-host-only-share'),
+    optAllowGuestDraw: document.getElementById('opt-allow-guest-draw'),
     chatMessages: document.getElementById('chat-messages'),
     chatForm: document.getElementById('chat-form'),
     chatInput: document.getElementById('chat-input'),
     participantsList: document.getElementById('participants-list'),
     remoteAudios: document.getElementById('remote-audios')
   };
+
+  const drawCtx = el.annotationCanvas.getContext('2d');
+
+  // ==================== NOTIFICATION SOUNDS (WEB AUDIO API) ====================
+  function playNotificationSound(type = 'message') {
+    if (!state.soundEnabled) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!state.audioCtx) state.audioCtx = new AudioCtx();
+      if (state.audioCtx.state === 'suspended') {
+        state.audioCtx.resume().catch(() => {});
+      }
+
+      const ctx = state.audioCtx;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      if (type === 'message') {
+        // Soft two-note chime
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(660, now);
+        osc.frequency.setValueAtTime(880, now + 0.08);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.exponentialRampToValueAtTime(0.11, now + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+        osc.start(now);
+        osc.stop(now + 0.26);
+      } else if (type === 'join') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(523.25, now);
+        osc.frequency.setValueAtTime(659.25, now + 0.09);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.exponentialRampToValueAtTime(0.08, now + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.start(now);
+        osc.stop(now + 0.24);
+      }
+    } catch {
+      // Ignore autoplay restriction errors before user interaction
+    }
+  }
 
   // ==================== HELPERS ====================
   function refreshIcons() {
@@ -214,6 +293,197 @@
     }
   }
 
+  function canShareScreen() {
+    return state.isHost || !state.roomSettings.hostOnlyShare;
+  }
+
+  function canDraw() {
+    return state.isHost || state.roomSettings.allowGuestDraw;
+  }
+
+  // ==================== CINEMA MODE BOTTOM-LEFT POPUPS ====================
+  function showCinemaChatPopup(msg) {
+    // Only show when a screen stream is active on stage
+    if (el.stageVideoWrapper.classList.contains('hidden')) return;
+
+    const popup = document.createElement('div');
+    popup.className = 'cinema-popup';
+
+    const author = document.createElement('span');
+    author.className = 'cinema-popup-author';
+    author.style.color = msg.color || '#a5b4fc';
+    author.textContent = msg.senderId === state.myPeerId ? 'Sen:' : `${msg.senderName}:`;
+
+    const text = document.createElement('span');
+    text.textContent = msg.text;
+
+    popup.appendChild(author);
+    popup.appendChild(text);
+    el.cinemaChatPopups.appendChild(popup);
+
+    // Keep at most 3 popups stacked
+    while (el.cinemaChatPopups.children.length > 3) {
+      el.cinemaChatPopups.firstElementChild.remove();
+    }
+
+    setTimeout(() => {
+      popup.classList.add('fade-out');
+      setTimeout(() => popup.remove(), 380);
+    }, 4500);
+  }
+
+  // ==================== ZERO-FREEZE OVERLAY ANNOTATION ENGINE ====================
+  function getVideoRenderRect() {
+    const wrapW = el.annotationCanvas.clientWidth;
+    const wrapH = el.annotationCanvas.clientHeight;
+    const vidW = el.screenVideo.videoWidth || wrapW;
+    const vidH = el.screenVideo.videoHeight || wrapH;
+
+    if (!wrapW || !wrapH || !vidW || !vidH) {
+      return { x: 0, y: 0, w: wrapW || 1, h: wrapH || 1 };
+    }
+
+    const scale = Math.min(wrapW / vidW, wrapH / vidH);
+    const drawW = vidW * scale;
+    const drawH = vidH * scale;
+    return {
+      x: (wrapW - drawW) / 2,
+      y: (wrapH - drawH) / 2,
+      w: drawW,
+      h: drawH
+    };
+  }
+
+  function syncCanvasSize() {
+    const rect = el.stageVideoWrapper.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.round(rect.width * dpr));
+    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    if (el.annotationCanvas.width !== targetW || el.annotationCanvas.height !== targetH) {
+      el.annotationCanvas.width = targetW;
+      el.annotationCanvas.height = targetH;
+      drawCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      state.canvasDirty = true;
+    }
+  }
+
+  function startAnnotationRenderLoop() {
+    if (state.rafId) return;
+    const loop = () => {
+      const now = performance.now();
+      const hasLaser = state.laserSegments.length > 0;
+      if (hasLaser) {
+        state.laserSegments = state.laserSegments.filter((s) => now - s.ts < 1400);
+        state.canvasDirty = true;
+      }
+
+      if (state.canvasDirty) {
+        renderAnnotations(now);
+        state.canvasDirty = false;
+      }
+
+      if (!el.stageVideoWrapper.classList.contains('hidden')) {
+        state.rafId = requestAnimationFrame(loop);
+      } else {
+        state.rafId = null;
+      }
+    };
+    state.rafId = requestAnimationFrame(loop);
+  }
+
+  function stopAnnotationRenderLoop() {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+  }
+
+  function renderAnnotations(now) {
+    syncCanvasSize();
+    const cw = el.annotationCanvas.clientWidth;
+    const ch = el.annotationCanvas.clientHeight;
+    drawCtx.clearRect(0, 0, cw, ch);
+
+    if (state.penSegments.length === 0 && state.laserSegments.length === 0) return;
+
+    const vRect = getVideoRenderRect();
+    drawCtx.lineCap = 'round';
+    drawCtx.lineJoin = 'round';
+
+    for (const seg of state.penSegments) {
+      drawCtx.globalAlpha = 1;
+      drawCtx.strokeStyle = seg.color;
+      drawCtx.lineWidth = seg.width;
+      drawCtx.beginPath();
+      drawCtx.moveTo(vRect.x + seg.x1 * vRect.w, vRect.y + seg.y1 * vRect.h);
+      drawCtx.lineTo(vRect.x + seg.x2 * vRect.w, vRect.y + seg.y2 * vRect.h);
+      drawCtx.stroke();
+    }
+
+    for (const seg of state.laserSegments) {
+      const age = now - seg.ts;
+      const alpha = Math.max(0, 1 - age / 1400);
+      drawCtx.globalAlpha = alpha;
+      drawCtx.strokeStyle = seg.color;
+      drawCtx.lineWidth = seg.width + 2;
+      drawCtx.shadowColor = seg.color;
+      drawCtx.shadowBlur = 10;
+      drawCtx.beginPath();
+      drawCtx.moveTo(vRect.x + seg.x1 * vRect.w, vRect.y + seg.y1 * vRect.h);
+      drawCtx.lineTo(vRect.x + seg.x2 * vRect.w, vRect.y + seg.y2 * vRect.h);
+      drawCtx.stroke();
+    }
+
+    drawCtx.shadowBlur = 0;
+    drawCtx.globalAlpha = 1;
+  }
+
+  function addAnnotationSegment(seg) {
+    if (seg.tool === 'laser') {
+      state.laserSegments.push({ ...seg, ts: performance.now() });
+      if (state.laserSegments.length > 400) state.laserSegments.shift();
+    } else {
+      state.penSegments.push(seg);
+      if (state.penSegments.length > 3000) state.penSegments.shift();
+    }
+    state.canvasDirty = true;
+  }
+
+  function clearAnnotations(broadcast = false) {
+    state.penSegments = [];
+    state.laserSegments = [];
+    state.canvasDirty = true;
+    if (broadcast) {
+      sendControlMessage({ type: 'draw_clear' });
+    }
+  }
+
+  function pointerToNormalized(e) {
+    const rect = el.annotationCanvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const vRect = getVideoRenderRect();
+    return {
+      x: Math.min(1, Math.max(0, (px - vRect.x) / vRect.w)),
+      y: Math.min(1, Math.max(0, (py - vRect.y) / vRect.h))
+    };
+  }
+
+  function setDrawMode(enabled) {
+    if (enabled && !canDraw()) {
+      showToast('Oda sahibi katılımcıların çizim yapmasını kapattı.', 'error');
+      return;
+    }
+    if (enabled && el.stageVideoWrapper.classList.contains('hidden')) {
+      showToast('Çizim yapmak için önce bir ekran paylaşımı aktif olmalı.', 'info');
+      return;
+    }
+    state.drawMode = enabled;
+    el.annotationCanvas.classList.toggle('drawing-active', enabled);
+    el.drawToolbar.classList.toggle('hidden', !enabled);
+    updateControlButtons();
+  }
+
   // ==================== LOBBY INIT ====================
   function switchLobbyTab(tab) {
     showLobbyError('');
@@ -236,7 +506,7 @@
 
   function initFromUrl() {
     el.createRoomCode.value = generateRoomCode();
-    const savedName = localStorage.getItem('shareroom_name');
+    const savedName = localStorage.getItem('peekroom_name');
     if (savedName) {
       el.createName.value = savedName;
       el.joinName.value = savedName;
@@ -307,24 +577,52 @@
     });
   }
 
+  function sendControlMessage(payload) {
+    if (state.isHost) {
+      broadcastFromHost(payload);
+    } else if (state.hostConnection && state.hostConnection.open) {
+      state.hostConnection.send(payload);
+    }
+  }
+
   // ==================== ENTER / LEAVE ROOM ====================
   function enterRoomUI() {
     el.lobbyView.classList.add('hidden');
     el.roomView.classList.remove('hidden');
     el.roomCodeDisplay.textContent = state.roomCode;
     el.roomLockBadge.classList.toggle('hidden', !state.hasPassword);
+    el.hostControls.classList.toggle('hidden', !state.isHost);
 
-    // Update browser URL cleanly without reload
     const url = new URL(window.location.href);
     url.searchParams.set('room', state.roomCode);
     window.history.replaceState({}, '', url.toString());
 
+    applyRoomSettingsUI();
     renderParticipants();
     updateControlButtons();
     refreshIcons();
   }
 
+  function applyRoomSettingsUI() {
+    el.roomClosedBadge.classList.toggle('hidden', !state.roomSettings.locked);
+    if (state.isHost) {
+      el.optLockRoom.checked = state.roomSettings.locked;
+      el.optHostOnlyShare.checked = state.roomSettings.hostOnlyShare;
+      el.optAllowGuestDraw.checked = state.roomSettings.allowGuestDraw;
+    }
+    if (!canDraw() && state.drawMode) {
+      setDrawMode(false);
+    }
+    if (!canShareScreen() && state.localScreenStream) {
+      stopScreenShare(true);
+      showToast('Oda sahibi ekran paylaşımını sadece kendisine sınırlandırdı.', 'info');
+    }
+    updateControlButtons();
+  }
+
   function leaveRoom(reasonMsg) {
+    setDrawMode(false);
+    stopAnnotationRenderLoop();
     stopScreenShare(false);
     stopMicrophone(false);
 
@@ -356,12 +654,16 @@
 
     state.participants.clear();
     state.chatHistory = [];
+    state.penSegments = [];
+    state.laserSegments = [];
     state.activeSharerId = null;
     state.activeShareMeta = '';
     state.unreadCount = 0;
+    state.roomSettings = { locked: false, hostOnlyShare: false, allowGuestDraw: true };
 
     el.chatMessages.innerHTML = '';
     el.participantsList.innerHTML = '';
+    el.cinemaChatPopups.innerHTML = '';
     clearStageVideo();
 
     el.roomView.classList.add('hidden');
@@ -389,6 +691,7 @@
       state.roomCode = roomCode;
       state.roomPassword = password;
       state.hasPassword = Boolean(password);
+      state.roomSettings = { locked: false, hostOnlyShare: false, allowGuestDraw: true };
 
       state.participants.set(id, {
         id,
@@ -420,6 +723,13 @@
 
         if (!authenticated) {
           if (data.type !== 'auth') return;
+
+          if (state.roomSettings.locked) {
+            conn.send({ type: 'auth_error', message: 'Oda sahibi bu odayı yeni girişlere kilitledi.' });
+            setTimeout(() => conn.close(), 250);
+            return;
+          }
+
           const providedPass = typeof data.password === 'string' ? data.password : '';
           if (state.hasPassword && providedPass !== state.roomPassword) {
             conn.send({ type: 'auth_error', message: 'Oda şifresi hatalı!' });
@@ -441,28 +751,25 @@
           state.guestConnections.set(conn.peer, conn);
           state.participants.set(conn.peer, participant);
 
-          // Send welcome snapshot to new guest
           conn.send({
             type: 'auth_ok',
             roomCode: state.roomCode,
             hasPassword: state.hasPassword,
+            roomSettings: state.roomSettings,
             participants: Array.from(state.participants.values()),
             chatHistory: state.chatHistory.slice(-60),
+            penSegments: state.penSegments.slice(-800),
             activeSharerId: state.activeSharerId,
             activeShareMeta: state.activeShareMeta
           });
 
-          // Notify everyone else
-          broadcastFromHost({
-            type: 'peer_joined',
-            participant
-          }, conn.peer);
+          broadcastFromHost({ type: 'peer_joined', participant }, conn.peer);
 
           renderParticipants();
           addSystemMessage(`${guestName} odaya katıldı.`);
           showToast(`${guestName} odaya katıldı`, 'info');
+          playNotificationSound('join');
 
-          // If someone is currently sharing screen, ask them to call the new guest
           if (state.activeSharerId) {
             if (state.activeSharerId === state.myPeerId && state.localScreenStream) {
               callPeerWithScreen(conn.peer);
@@ -474,11 +781,9 @@
             }
           }
 
-          // If host has mic on, call the new guest
           if (state.micEnabled && state.localMicStream) {
             callPeerWithMic(conn.peer);
           }
-          // Ask other guests with active mic to call the new guest
           for (const [pId, p] of state.participants.entries()) {
             if (p.micOn && pId !== state.myPeerId && pId !== conn.peer) {
               const pConn = state.guestConnections.get(pId);
@@ -490,7 +795,6 @@
           return;
         }
 
-        // Authenticated messages from guest
         handleHostReceivedMessage(conn.peer, data);
       });
 
@@ -524,7 +828,24 @@
         };
         state.chatHistory.push(msg);
         renderChatMessage(msg);
+        showCinemaChatPopup(msg);
+        playNotificationSound('message');
         broadcastFromHost({ type: 'chat', msg });
+        break;
+      }
+
+      case 'draw_segment': {
+        if (!state.roomSettings.allowGuestDraw) return;
+        if (!data.seg) return;
+        addAnnotationSegment(data.seg);
+        broadcastFromHost({ type: 'draw_segment', seg: data.seg }, senderId);
+        break;
+      }
+
+      case 'draw_clear': {
+        if (!state.roomSettings.allowGuestDraw) return;
+        clearAnnotations(false);
+        broadcastFromHost({ type: 'draw_clear' }, senderId);
         break;
       }
 
@@ -536,7 +857,7 @@
       }
 
       case 'share_started': {
-        // Clear previous sharer flag if any
+        if (state.roomSettings.hostOnlyShare) return;
         if (state.activeSharerId && state.participants.has(state.activeSharerId)) {
           state.participants.get(state.activeSharerId).isSharing = false;
         }
@@ -571,6 +892,39 @@
         break;
       }
     }
+  }
+
+  function hostKickGuest(peerId) {
+    if (!state.isHost) return;
+    const conn = state.guestConnections.get(peerId);
+    const p = state.participants.get(peerId);
+    if (!conn || !p) return;
+    conn.send({ type: 'kicked', message: 'Oda sahibi tarafından odadan çıkarıldınız.' });
+    setTimeout(() => {
+      conn.close();
+      handleGuestDisconnected(peerId);
+    }, 150);
+    showToast(`${p.name} odadan çıkarıldı.`, 'info');
+  }
+
+  function hostMuteGuest(peerId) {
+    if (!state.isHost) return;
+    const conn = state.guestConnections.get(peerId);
+    const p = state.participants.get(peerId);
+    if (!conn || !p) return;
+    conn.send({ type: 'force_mute' });
+    showToast(`${p.name} susturuldu.`, 'info');
+  }
+
+  function hostUpdateSettings() {
+    if (!state.isHost) return;
+    state.roomSettings = {
+      locked: el.optLockRoom.checked,
+      hostOnlyShare: el.optHostOnlyShare.checked,
+      allowGuestDraw: el.optAllowGuestDraw.checked
+    };
+    applyRoomSettingsUI();
+    broadcastFromHost({ type: 'room_settings', roomSettings: state.roomSettings });
   }
 
   function handleGuestDisconnected(peerId) {
@@ -621,6 +975,8 @@
       const conn = peer.connect(hostId, { reliable: true });
       state.hostConnection = conn;
 
+      let kickedReason = null;
+
       await new Promise((resolve, reject) => {
         let done = false;
         const timeout = setTimeout(() => {
@@ -652,6 +1008,9 @@
               return;
             }
           } else {
+            if (data.type === 'kicked') {
+              kickedReason = data.message || 'Odadan çıkarıldınız.';
+            }
             handleGuestReceivedMessage(data);
           }
         });
@@ -670,7 +1029,7 @@
             clearTimeout(timeout);
             reject(new Error('Oda bağlantısı kapandı.'));
           } else {
-            leaveRoom('Oda sahibi bağlantıyı kapattı.');
+            leaveRoom(kickedReason || 'Oda sahibi bağlantıyı kapattı.');
           }
         });
       });
@@ -686,8 +1045,10 @@
 
   function handleGuestAuthOk(data) {
     state.hasPassword = Boolean(data.hasPassword);
+    state.roomSettings = data.roomSettings || { locked: false, hostOnlyShare: false, allowGuestDraw: true };
     state.activeSharerId = data.activeSharerId || null;
     state.activeShareMeta = data.activeShareMeta || '';
+    state.penSegments = Array.isArray(data.penSegments) ? data.penSegments : [];
 
     state.participants.clear();
     for (const p of data.participants || []) {
@@ -711,6 +1072,7 @@
         renderParticipants();
         addSystemMessage(`${data.participant.name} odaya katıldı.`);
         showToast(`${data.participant.name} odaya katıldı`, 'info');
+        playNotificationSound('join');
         break;
       }
 
@@ -725,6 +1087,44 @@
       case 'chat': {
         state.chatHistory.push(data.msg);
         renderChatMessage(data.msg);
+        if (data.msg.senderId !== state.myPeerId) {
+          showCinemaChatPopup(data.msg);
+          playNotificationSound('message');
+        }
+        break;
+      }
+
+      case 'draw_segment': {
+        if (data.seg) addAnnotationSegment(data.seg);
+        break;
+      }
+
+      case 'draw_clear': {
+        clearAnnotations(false);
+        break;
+      }
+
+      case 'room_settings': {
+        if (data.roomSettings) {
+          state.roomSettings = data.roomSettings;
+          applyRoomSettingsUI();
+        }
+        break;
+      }
+
+      case 'force_mute': {
+        if (state.micEnabled && state.localMicStream) {
+          state.micEnabled = false;
+          state.localMicStream.getAudioTracks().forEach((t) => { t.enabled = false; });
+          const me = state.participants.get(state.myPeerId);
+          if (me) me.micOn = false;
+          if (state.hostConnection && state.hostConnection.open) {
+            state.hostConnection.send({ type: 'mic_state', micOn: false });
+          }
+          updateControlButtons();
+          renderParticipants();
+          showToast('Oda sahibi mikrofonunuzu kapattı.', 'info');
+        }
         break;
       }
 
@@ -788,7 +1188,7 @@
   function setupCommonPeerHandlers(peer) {
     peer.on('call', (call) => {
       const meta = call.metadata || {};
-      call.answer(); // receive-only answer
+      call.answer();
 
       call.on('stream', (remoteStream) => {
         if (meta.kind === 'screen') {
@@ -818,6 +1218,11 @@
   }
 
   async function startScreenShare() {
+    if (!canShareScreen()) {
+      showToast('Bu odada sadece oda sahibi ekran paylaşabilir.', 'error');
+      return;
+    }
+
     const presetKey = el.qualitySelect.value;
     const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS['1080p30'];
     const includeAudio = el.systemAudioToggle.checked;
@@ -834,7 +1239,6 @@
           : false
       });
 
-      // Stop previous share if any
       if (state.localScreenStream) {
         stopScreenShare(false);
       }
@@ -846,7 +1250,6 @@
       const me = state.participants.get(state.myPeerId);
       if (me) me.isSharing = true;
 
-      // Handle native browser "Stop sharing" button
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.onended = () => stopScreenShare(true);
@@ -856,7 +1259,6 @@
       updateControlButtons();
       renderParticipants();
 
-      // Notify room
       if (state.isHost) {
         for (const p of state.participants.values()) {
           if (p.id !== state.myPeerId) p.isSharing = false;
@@ -869,14 +1271,10 @@
         });
         addSystemMessage('Ekran paylaşımını başlattın.');
       } else if (state.hostConnection && state.hostConnection.open) {
-        state.hostConnection.send({
-          type: 'share_started',
-          meta: preset.label
-        });
+        state.hostConnection.send({ type: 'share_started', meta: preset.label });
         addSystemMessage('Ekran paylaşımını başlattın.');
       }
 
-      // Call all other participants with screen stream
       for (const peerId of state.participants.keys()) {
         if (peerId !== state.myPeerId) {
           callPeerWithScreen(peerId);
@@ -954,7 +1352,6 @@
         state.localMicStream = stream;
         state.micEnabled = true;
 
-        // Call all peers with mic
         for (const peerId of state.participants.keys()) {
           if (peerId !== state.myPeerId) {
             callPeerWithMic(peerId);
@@ -1047,7 +1444,6 @@
     el.stageEmpty.classList.add('hidden');
     el.stageVideoWrapper.classList.remove('hidden');
     el.screenVideo.srcObject = stream;
-    // Always mute own local screen preview to prevent audio feedback
     el.screenVideo.muted = isLocalPreview;
     el.streamVolumeWrap.classList.toggle('hidden', isLocalPreview);
     if (!isLocalPreview) {
@@ -1057,27 +1453,42 @@
     el.presenterName.textContent = presenterName;
     el.streamMeta.textContent = metaLabel ? `• ${metaLabel}` : '';
     el.screenVideo.play().catch(() => {});
+
+    state.canvasDirty = true;
+    startAnnotationRenderLoop();
   }
 
   function clearStageVideo() {
+    setDrawMode(false);
+    stopAnnotationRenderLoop();
     el.screenVideo.srcObject = null;
     el.stageVideoWrapper.classList.add('hidden');
     el.stageEmpty.classList.remove('hidden');
+    clearAnnotations(false);
   }
 
   function updateControlButtons() {
-    // Mic button
     const micIcon = state.micEnabled ? 'mic' : 'mic-off';
     el.btnMic.classList.toggle('active-mic', state.micEnabled);
     el.btnMic.innerHTML = `<i data-lucide="${micIcon}"></i><span>${state.micEnabled ? 'Mikrofon Açık' : 'Mikrofon'}</span>`;
 
-    // Screen share button
     const sharing = Boolean(state.localScreenStream);
+    el.btnShareScreen.disabled = !sharing && !canShareScreen();
+    el.btnEmptyShare.disabled = !canShareScreen();
     el.btnShareScreen.classList.toggle('sharing', sharing);
     el.btnShareScreen.classList.toggle('dock-btn-accent', !sharing);
     el.btnShareScreen.innerHTML = sharing
       ? `<i data-lucide="monitor-off"></i><span>Paylaşımı Durdur</span>`
       : `<i data-lucide="monitor-up"></i><span>Ekran Paylaş</span>`;
+
+    el.btnDrawToggle.disabled = !canDraw();
+    el.btnDrawToggle.classList.toggle('active-draw', state.drawMode);
+    el.btnDrawToggle.innerHTML = `<i data-lucide="pencil"></i><span>${state.drawMode ? 'Çizim Açık' : 'Çizim'}</span>`;
+
+    el.btnSoundToggle.classList.toggle('muted', !state.soundEnabled);
+    el.btnSoundToggle.innerHTML = state.soundEnabled
+      ? '<i data-lucide="bell"></i>'
+      : '<i data-lucide="bell-off"></i>';
 
     refreshIcons();
   }
@@ -1099,6 +1510,7 @@
       };
       state.chatHistory.push(msg);
       renderChatMessage(msg);
+      showCinemaChatPopup(msg);
       broadcastFromHost({ type: 'chat', msg });
     } else if (state.hostConnection && state.hostConnection.open) {
       state.hostConnection.send({ type: 'chat', text: clean });
@@ -1240,6 +1652,26 @@
         ? `<i data-lucide="mic" class="mic-on" title="Mikrofon açık"></i>`
         : `<i data-lucide="mic-off" title="Mikrofon kapalı"></i>`;
 
+      // Host moderation buttons for remote guests
+      if (state.isHost && p.id !== state.myPeerId) {
+        if (p.micOn) {
+          const muteBtn = document.createElement('button');
+          muteBtn.type = 'button';
+          muteBtn.className = 'mod-action-btn';
+          muteBtn.title = 'Mikrofonu sustur';
+          muteBtn.innerHTML = '<i data-lucide="volume-x"></i>';
+          muteBtn.addEventListener('click', () => hostMuteGuest(p.id));
+          icons.appendChild(muteBtn);
+        }
+        const kickBtn = document.createElement('button');
+        kickBtn.type = 'button';
+        kickBtn.className = 'mod-action-btn kick';
+        kickBtn.title = 'Odadan çıkar';
+        kickBtn.innerHTML = '<i data-lucide="user-x"></i>';
+        kickBtn.addEventListener('click', () => hostKickGuest(p.id));
+        icons.appendChild(kickBtn);
+      }
+
       item.appendChild(left);
       item.appendChild(icons);
       el.participantsList.appendChild(item);
@@ -1266,7 +1698,7 @@
         showLobbyError('Lütfen geçerli bir isim ve en az 3 karakterli oda kodu girin.');
         return;
       }
-      localStorage.setItem('shareroom_name', name);
+      localStorage.setItem('peekroom_name', name);
       startHostRoom(name, code, pass);
     });
 
@@ -1279,13 +1711,19 @@
         showLobbyError('Lütfen adınızı ve geçerli bir oda kodunu girin.');
         return;
       }
-      localStorage.setItem('shareroom_name', name);
+      localStorage.setItem('peekroom_name', name);
       joinGuestRoom(name, code, pass);
     });
 
     el.btnCopyLink.addEventListener('click', copyInviteLink);
     el.btnEmptyCopy.addEventListener('click', copyInviteLink);
     el.btnLeaveRoom.addEventListener('click', () => leaveRoom('Odadan ayrıldın.'));
+
+    el.btnSoundToggle.addEventListener('click', () => {
+      state.soundEnabled = !state.soundEnabled;
+      updateControlButtons();
+      showToast(state.soundEnabled ? 'Bildirim sesleri açıldı' : 'Bildirim sesleri kapatıldı', 'info');
+    });
 
     el.btnShareScreen.addEventListener('click', () => {
       if (state.localScreenStream) {
@@ -1296,6 +1734,84 @@
     });
     el.btnEmptyShare.addEventListener('click', startScreenShare);
     el.btnMic.addEventListener('click', toggleMicrophone);
+    el.btnDrawToggle.addEventListener('click', () => setDrawMode(!state.drawMode));
+
+    // Drawing tools
+    el.toolPen.addEventListener('click', () => {
+      state.drawTool = 'pen';
+      el.toolPen.classList.add('active');
+      el.toolLaser.classList.remove('active');
+    });
+    el.toolLaser.addEventListener('click', () => {
+      state.drawTool = 'laser';
+      el.toolLaser.classList.add('active');
+      el.toolPen.classList.remove('active');
+    });
+    el.colorSwatches.addEventListener('click', (e) => {
+      const btn = e.target.closest('.swatch');
+      if (!btn) return;
+      state.drawColor = btn.dataset.color;
+      el.colorSwatches.querySelectorAll('.swatch').forEach((s) => s.classList.remove('active'));
+      btn.classList.add('active');
+    });
+    el.btnClearDraw.addEventListener('click', () => clearAnnotations(true));
+
+    // Pointer events on overlay canvas (throttled vector transmission = zero video freeze)
+    el.annotationCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.drawMode || !canDraw()) return;
+      el.annotationCanvas.setPointerCapture(e.pointerId);
+      state.isPointerDown = true;
+      state.lastNormPoint = pointerToNormalized(e);
+      state.lastSendTs = 0;
+    });
+
+    el.annotationCanvas.addEventListener('pointermove', (e) => {
+      if (!state.isPointerDown || !state.drawMode) return;
+      const now = performance.now();
+      if (now - state.lastSendTs < 16) return; // max ~60Hz vector segments
+      state.lastSendTs = now;
+
+      const nextPt = pointerToNormalized(e);
+      const prev = state.lastNormPoint;
+      if (!prev) {
+        state.lastNormPoint = nextPt;
+        return;
+      }
+
+      const dx = nextPt.x - prev.x;
+      const dy = nextPt.y - prev.y;
+      if (dx * dx + dy * dy < 0.000004) return;
+
+      const seg = {
+        x1: Number(prev.x.toFixed(4)),
+        y1: Number(prev.y.toFixed(4)),
+        x2: Number(nextPt.x.toFixed(4)),
+        y2: Number(nextPt.y.toFixed(4)),
+        color: state.drawColor,
+        width: state.drawTool === 'laser' ? 4 : 3,
+        tool: state.drawTool
+      };
+
+      state.lastNormPoint = nextPt;
+      addAnnotationSegment(seg);
+      sendControlMessage({ type: 'draw_segment', seg });
+    });
+
+    const endDraw = () => {
+      state.isPointerDown = false;
+      state.lastNormPoint = null;
+    };
+    el.annotationCanvas.addEventListener('pointerup', endDraw);
+    el.annotationCanvas.addEventListener('pointercancel', endDraw);
+
+    window.addEventListener('resize', () => { state.canvasDirty = true; });
+    document.addEventListener('fullscreenchange', () => { state.canvasDirty = true; });
+    el.screenVideo.addEventListener('loadedmetadata', () => { state.canvasDirty = true; });
+
+    // Host moderation toggles
+    el.optLockRoom.addEventListener('change', hostUpdateSettings);
+    el.optHostOnlyShare.addEventListener('change', hostUpdateSettings);
+    el.optAllowGuestDraw.addEventListener('change', hostUpdateSettings);
 
     // Stream volume & fullscreen & PiP
     el.streamVolume.addEventListener('input', () => {
@@ -1360,7 +1876,6 @@
       el.panelChat.classList.add('hidden');
     });
 
-    // Chat submit
     el.chatForm.addEventListener('submit', (e) => {
       e.preventDefault();
       sendChatMessage(el.chatInput.value);
